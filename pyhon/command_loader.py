@@ -205,7 +205,7 @@ class HonCommandLoader:
         self, base_command: HonCommand, command: Dict[str, Any]
     ) -> None:
         for data in command.values():
-            if isinstance(data, str):
+            if not isinstance(data, dict):
                 continue
             # Haier nests the actual per-favourite override values (e.g.
             # dirtyLevel, temp, spinSpeed) one level deeper, inside
@@ -232,7 +232,7 @@ class HonCommandLoader:
         base_command: HonCommand, values: Dict[str, Any]
     ) -> None:
         for key, value in values.items():
-            if not (parameter := base_command.parameters.get(key)):
+            if value is None or not (parameter := base_command.parameters.get(key)):
                 continue
             with suppress(ValueError):
                 parameter.value = value

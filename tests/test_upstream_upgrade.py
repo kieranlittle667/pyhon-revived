@@ -45,6 +45,7 @@ async def test_archive_exports_appliance_record_in_reimportable_shape(tmp_path):
         model_id="fixture",
         info={"applianceTypeName": "TD", "attributes": {"model": "fixture"}},
     )
+    device.api.load_favourites = AsyncMock(return_value=[])
     files = await appliance_data(device, tmp_path)
     record_path = next(path for path in files if path.name == "appliance_data.json")
     record = json.loads(record_path.read_text(encoding="utf-8"))
