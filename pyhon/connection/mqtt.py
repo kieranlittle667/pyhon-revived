@@ -139,6 +139,8 @@ class MQTTClient:
         self, appliance: HonAppliance, topic: str | None, payload: dict[str, Any]
     ) -> None:
         if topic and "appliancestatus" in topic:
+            # Status is proof of connectivity even if the presence event was missed.
+            appliance.connection = True
             self._update_parameters(appliance, payload.get("parameters", []))
         elif topic and "disconnected" in topic:
             appliance.connection = False
