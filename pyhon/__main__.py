@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 import json
-import logging
 import sys
 from getpass import getpass
 from pathlib import Path
@@ -12,9 +11,9 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # pylint: disable=wrong-import-position
-from pyhon import Hon, HonAPI, diagnose, printer
+from pyhon import Hon, HonAPI, diagnose, log, printer
 
-_LOGGER = logging.getLogger(__name__)
+_LOGGER = log.get_logger(__name__)
 
 
 def get_arguments() -> Dict[str, Any]:
@@ -24,10 +23,10 @@ def get_arguments() -> Dict[str, Any]:
     parser.add_argument("-p", "--password", help="password for haier hOn account")
     subparser = parser.add_subparsers(title="commands", metavar="COMMAND")
     keys = subparser.add_parser("keys", help="print as key format")
-    keys.add_argument("keys", help="print as key format", action="store_true")
+    keys.set_defaults(keys=True)
     keys.add_argument("--all", help="print also full keys", action="store_true")
-    export = subparser.add_parser("export")
-    export.add_argument("export", help="export pyhon data", action="store_true")
+    export = subparser.add_parser("export", help="export pyhon data")
+    export.set_defaults(export=True)
     export.add_argument("--zip", help="create zip archive", action="store_true")
     export.add_argument("--anonymous", help="anonymize data", action="store_true")
     export.add_argument("directory", nargs="?", default=Path().cwd())

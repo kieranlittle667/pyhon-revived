@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import suppress
+from copy import copy
 from typing import Dict, Any, Optional, TYPE_CHECKING, List
 
 from pyhon.commands import HonCommand
@@ -186,7 +187,7 @@ class HonCommandLoader:
             name, command_name, base = self._get_favourite_info(favourite)
             if not base:
                 continue
-            base_command = base.copy_with_parameters()
+            base_command: HonCommand = copy(base)
             self._update_base_command_with_data(base_command, favourite)
             self._update_base_command_with_favourite(base_command)
             self._update_program_categories(command_name, name, base_command)
@@ -205,7 +206,7 @@ class HonCommandLoader:
         self, base_command: HonCommand, command: Dict[str, Any]
     ) -> None:
         for data in command.values():
-            if isinstance(data, str):
+            if not isinstance(data, dict):
                 continue
             # Haier nests the actual per-favourite override values (e.g.
             # dirtyLevel, temp, spinSpeed) one level deeper, inside
@@ -232,7 +233,7 @@ class HonCommandLoader:
         base_command: HonCommand, values: Dict[str, Any]
     ) -> None:
         for key, value in values.items():
-            if not (parameter := base_command.parameters.get(key)):
+            if value is None or not (parameter := base_command.parameters.get(key)):
                 continue
             with suppress(ValueError):
                 parameter.value = value

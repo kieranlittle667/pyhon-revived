@@ -199,3 +199,50 @@ async def test_close_cancels_watchdog_and_stops_mqtt():
     await hon.close()
     close_mqtt.assert_awaited_once()
     close_api.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["WM", "TD", "WD"])
+async def test_status_recovers_connection_when_presence_event_was_missed(kind):
+    device = await appliance(kind)
+    device.connection = False
+    mqtt, hon = client(device)
+    mqtt._process_publish(
+        message(
+            "test/appliancestatus",
+            {"parameters": [{"parName": "machMode", "parNewVal": "3"}]},
+        )
+    )
+    assert device.connection is True
+    assert device.get("attributes.lastConnEvent.category") == "CONNECTED"
+    assert device.get("active") is True
+    assert device.get("pause") is True
+    hon.notify.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_shared_topic_isolates_failure_and_resolves_option_aliases():
+    device = await appliance()
+    device._appliance_model = {"options": {"opt5": "doorStatus"}}
+    mqtt, hon = client(device)
+    broken = SimpleNamespace(
+        info=device.info,
+        update_parameters=Mock(side_effect=ValueError("bad appliance")),
+    )
+    hon.appliances.insert(0, broken)
+    mqtt._process_publish(
+        message(
+            "test/appliancestatus",
+            {
+                "parameters": [
+                    None,
+                    {"parName": "opt5", "parNewVal": "0"},
+                    {"parName": "newParameter", "parNewVal": "4"},
+                ]
+            },
+        )
+    )
+    assert device.get("doorStatus") == 0
+    assert device.get("newParameter") == 4
+    assert device._push_revision == 1
+    hon.notify.assert_called_once()

@@ -1,10 +1,9 @@
-import logging
-
 from typing import Dict, Any, List
 
+from pyhon import log
 from pyhon.parameter.base import HonParameter
 
-_LOGGER = logging.getLogger(__name__)
+_LOGGER = log.get_logger(__name__)
 
 
 def clean_value(value: str | float) -> str:
@@ -27,6 +26,9 @@ class HonParameterEnum(HonParameter):
         self._default = str(default) if default is not None else ""
         self._value = self._default or "0"
         self._values = self._attributes.get("enumValues", [])
+
+    def reset_allowed_values(self) -> None:
+        self.values = list(self._attributes.get("enumValues", []))
 
     def __repr__(self) -> str:
         return f"{self.__class__} (<{self.key}> {self.values})"
@@ -52,9 +54,9 @@ class HonParameterEnum(HonParameter):
 
     @value.setter
     def value(self, value: str | float) -> None:
-        value = str(value)
         if clean_value(value) in self.values:
             self._value = value
+            self._has_value = True
             self.check_trigger(value)
         else:
             raise ValueError(f"Allowed values: {self._values} But was: {value}")

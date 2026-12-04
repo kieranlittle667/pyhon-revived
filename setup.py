@@ -7,8 +7,8 @@ with open("README.md", "r", encoding="utf-8") as f:
 
 setup(
     name="pyhon-revived",
-    version="0.19.5.dev0",
-    author="Andre Basche, Michał Małolepszy",
+    version="0.20.3.dev0",
+    author="Andre Basche, MichaÅ‚ MaÅ‚olepszy",
     description="Control hOn devices with python",
     long_description=long_description,
     long_description_content_type="text/markdown",
@@ -20,10 +20,9 @@ setup(
     platforms="any",
     packages=find_packages(),
     include_package_data=True,
-    python_requires=">=3.10",
+    python_requires=">=3.11",
     install_requires=[
         "aiohttp>=3.8.6",
-        "typing-extensions>=4.8",
         "yarl>=1.8",
         "awsiotsdk>=1.21.0",
     ],
@@ -32,10 +31,11 @@ setup(
         "Environment :: Console",
         "Natural Language :: English",
         "Operating System :: OS Independent",
-        "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
+        "Topic :: Home Automation",
         "Topic :: Software Development :: Libraries :: Python Modules",
     ],
     entry_points={

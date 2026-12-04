@@ -1,20 +1,19 @@
 import base64
 import hashlib
-import logging
 import secrets
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Tuple
 
 import aiohttp
 from aiohttp import ClientResponse
 
-from pyhon import const, exceptions
+from pyhon import const, exceptions, log
 from pyhon.connection.device import HonDevice
 from pyhon.connection.handler.auth import HonAuthConnectionHandler
 from pyhon.helper import redact_url
 
-_LOGGER = logging.getLogger(__name__)
+_LOGGER = log.get_logger(__name__)
 
 
 @dataclass
@@ -40,7 +39,7 @@ class HonAuth:
         self._email = email
         self._password = password
         self._device = device
-        self._expires: datetime = datetime.utcnow()
+        self._expires: datetime = datetime.now(UTC)
         self._auth = HonAuthData()
         self._session_id = ""
         self._code_verifier = ""
@@ -62,7 +61,7 @@ class HonAuth:
         return self._auth.refresh_token
 
     def _check_token_expiration(self, hours: int) -> bool:
-        return datetime.utcnow() >= self._expires + timedelta(hours=hours)
+        return datetime.now(UTC) >= self._expires + timedelta(hours=hours)
 
     @property
     def token_is_expired(self) -> bool:
@@ -147,7 +146,7 @@ class HonAuth:
             raise exceptions.HonAuthenticationError("Can't get api token")
         self._session_id = session_id
         self._code_verifier = code_verifier
-        self._expires = datetime.utcnow()
+        self._expires = datetime.now(UTC)
 
     async def refresh(self, refresh_token: str = "") -> bool:
         """Refresh the session.
@@ -173,7 +172,7 @@ class HonAuth:
         if self._session_id and self._code_verifier:
             try:
                 if await self._get_tokens(self._session_id, self._code_verifier):
-                    self._expires = datetime.utcnow()
+                    self._expires = datetime.now(UTC)
                     return True
             except exceptions.HonAuthenticationError:
                 pass
