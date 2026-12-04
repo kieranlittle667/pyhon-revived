@@ -4,6 +4,7 @@
 # pylint: disable=protected-access
 
 import asyncio
+from copy import copy
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -118,7 +119,7 @@ class ParameterContractTests(TestCase):
 
         base = HonCommand("settings", {}, Mock())
         base.parameters["temp"] = HonParameterFixed("temp", {"fixedValue": "20"}, "")
-        first, second = base.copy_with_parameters(), base.copy_with_parameters()
+        first, second = copy(base), copy(base)
         first.parameters["temp"].value = "60"
         first.parameters["extra"] = HonParameterFixed("extra", {}, "")
         self.assertEqual(base.parameters["temp"].value, "20")
@@ -140,19 +141,19 @@ class MQTTContractTests(TestCase):
             (SimpleNamespace(rejoined_session=True), True),
         ]:
             with self.subTest(settings=settings):
-                self.client._subscribed = True
+                self.client._state.subscribed = True
                 self.client._on_lifecycle_connection_success(
                     SimpleNamespace(negotiated_settings=settings)
                 )
-                self.assertEqual(self.client._subscribed, expected)
+                self.assertEqual(self.client._state.subscribed, expected)
 
     def test_partial_subscription_failure_can_be_retried(self):
         self.client._subscribe = Mock(side_effect=[RuntimeError("offline"), None])
         with self.assertRaises(RuntimeError):
             self.client._subscribe_appliances()
-        self.assertFalse(self.client._subscribed)
+        self.assertFalse(self.client._state.subscribed)
         self.client._subscribe_appliances()
-        self.assertTrue(self.client._subscribed)
+        self.assertTrue(self.client._state.subscribed)
 
 
 class ResponseLifetimeTests(IsolatedAsyncioTestCase):

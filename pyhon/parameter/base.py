@@ -1,17 +1,25 @@
+from dataclasses import dataclass
+
 from typing import Dict, Any, List, Tuple, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pyhon.rules import HonRule
 
 
+@dataclass
+class _ParameterMetadata:
+    category: str = ""
+    typology: str = ""
+    mandatory: int = 0
+
+
 class HonParameter:
     def __init__(self, key: str, attributes: Dict[str, Any], group: str) -> None:
         self._key = key
         self._attributes = attributes
-        self._category: str = ""
-        self._typology: str = ""
-        self._mandatory: int = 0
+        self._metadata = _ParameterMetadata()
         self._value: str | float = ""
+        self._has_value: bool = False
         self._group: str = group
         self._triggers: Dict[
             str, List[Tuple[Callable[["HonRule"], None], "HonRule"]]
@@ -19,9 +27,12 @@ class HonParameter:
         self._set_attributes()
 
     def _set_attributes(self) -> None:
-        self._category = self._attributes.get("category", "")
-        self._typology = self._attributes.get("typology", "")
-        self._mandatory = self._attributes.get("mandatory", 0)
+        self._metadata = _ParameterMetadata(
+            self._attributes.get("category", ""),
+            self._attributes.get("typology", ""),
+            self._attributes.get("mandatory", 0),
+        )
+        self._has_value = bool({"defaultValue", "fixedValue"} & self._attributes.keys())
 
     @property
     def key(self) -> str:
@@ -34,7 +45,18 @@ class HonParameter:
     @value.setter
     def value(self, value: str | float) -> None:
         self._value = value
+        self._has_value = True
         self.check_trigger(value)
+
+    @property
+    def has_value(self) -> bool:
+        """False if there is no default and no value has been set yet."""
+        return self._has_value
+
+    @property
+    def is_sent(self) -> bool:
+        """The app leaves out optional parameters without a value."""
+        return bool(self.mandatory) or self.has_value
 
     @property
     def intern_value(self) -> str:
@@ -46,15 +68,15 @@ class HonParameter:
 
     @property
     def category(self) -> str:
-        return self._category
+        return self._metadata.category
 
     @property
     def typology(self) -> str:
-        return self._typology
+        return self._metadata.typology
 
     @property
     def mandatory(self) -> int:
-        return self._mandatory
+        return self._metadata.mandatory
 
     @property
     def group(self) -> str:
@@ -96,3 +118,6 @@ class HonParameter:
 
     def reset(self) -> None:
         self._set_attributes()
+
+    def reset_allowed_values(self) -> None:
+        """Remove the limits set by a program or a rule."""

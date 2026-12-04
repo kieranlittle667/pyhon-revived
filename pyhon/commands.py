@@ -1,8 +1,7 @@
-import logging
 from copy import copy
 from typing import Optional, Dict, Any, List, TYPE_CHECKING, Union
 
-from pyhon import exceptions
+from pyhon import exceptions, log
 from pyhon.exceptions import ApiError, NoAuthenticationException
 from pyhon.parameter.base import HonParameter
 from pyhon.parameter.enum import HonParameterEnum
@@ -16,7 +15,7 @@ if TYPE_CHECKING:
     from pyhon import HonAPI
     from pyhon.appliance import HonAppliance
 
-_LOGGER = logging.getLogger(__name__)
+_LOGGER = log.get_logger(__name__)
 
 
 class HonCommand:
@@ -40,17 +39,16 @@ class HonCommand:
         attributes.pop("protocolType", "")
         self._load_parameters(attributes)
 
-    def copy_with_parameters(self) -> "HonCommand":
-        """Copy a command with independent parameter objects for a favourite."""
-        command = copy(self)
-        # This is a same-class copy; keep parameter replacement inside HonCommand.
-        command._parameters = {  # pylint: disable=protected-access
-            key: copy(value) for key, value in self._parameters.items()
-        }
-        return command
-
     def __repr__(self) -> str:
         return f"{self._name} command"
+
+    def __copy__(self) -> "HonCommand":
+        """Shallow copy with its own parameter objects, so changes to the copy
+        (e.g. a favourite derived from a base program) don't leak back."""
+        result = self.__class__.__new__(self.__class__)
+        result.__dict__.update(self.__dict__)
+        result._parameters = {key: copy(p) for key, p in self._parameters.items()}
+        return result
 
     @property
     def name(self) -> str:
@@ -84,7 +82,8 @@ class HonCommand:
     def parameter_groups(self) -> Dict[str, Dict[str, Union[str, float]]]:
         result: Dict[str, Dict[str, Union[str, float]]] = {}
         for name, parameter in self._parameters.items():
-            result.setdefault(parameter.group, {})[name] = parameter.intern_value
+            if parameter.is_sent:
+                result.setdefault(parameter.group, {})[name] = parameter.intern_value
         return result
 
     @property
@@ -115,12 +114,7 @@ class HonCommand:
         if name == "zoneMap" and self._appliance.zone:
             data["default"] = self._appliance.zone
         if data.get("category") == "rule":
-            if "fixedValue" in data:
-                self._rules.append(HonRuleSet(self, data["fixedValue"]))
-            elif "enumValues" in data:
-                self._rules.append(HonRuleSet(self, data["enumValues"]))
-            else:
-                _LOGGER.warning("Rule not supported: %s", data)
+            self._add_rule(data)
         match data.get("typology"):
             case "range":
                 self._parameters[name] = HonParameterRange(name, data, parameter)
@@ -135,6 +129,13 @@ class HonCommand:
             name = "program" if "PROGRAM" in self._category_name else "category"
             self._parameters[name] = HonParameterProgram(name, self, "custom")
 
+    def _add_rule(self, data: Dict[str, Any]) -> None:
+        for key in ("fixedValue", "enumValues"):
+            if key in data:
+                self._rules.append(HonRuleSet(self, data[key]))
+                return
+        _LOGGER.warning("Rule not supported: %s", data)
+
     async def send(self, only_mandatory: bool = False) -> bool:
         grouped_params = (
             self.mandatory_parameter_groups if only_mandatory else self.parameter_groups
@@ -143,10 +144,13 @@ class HonCommand:
         return await self.send_parameters(params)
 
     async def send_specific(self, param_names: List[str]) -> bool:
-        params: Dict[str, str | float] = {}
-        for key, parameter in self._parameters.items():
-            if key in param_names or parameter.mandatory:
-                params[key] = parameter.value
+        """Send the given and the mandatory parameters, like the app does when
+        settings are changed."""
+        params = {
+            key: value
+            for key, value in self.parameter_groups.get("parameters", {}).items()
+            if key in param_names or self._parameters[key].mandatory
+        }
         return await self.send_parameters(params)
 
     async def send_parameters(self, params: Dict[str, str | float]) -> bool:
@@ -154,7 +158,7 @@ class HonCommand:
         ancillary_params.pop("programRules", None)
         if "prStr" in params:
             params["prStr"] = self._category_name.upper()
-        self.appliance.sync_command_to_params(self.name)
+        self.appliance.sync_command_to_params(self.name, params)
         try:
             result = await self.api.send_command(
                 self._appliance,

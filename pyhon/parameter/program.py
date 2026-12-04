@@ -17,7 +17,7 @@ class HonParameterProgram(HonParameterEnum):
         else:
             self._value = command.category
         self._programs: Dict[str, "HonCommand"] = command.categories
-        self._typology: str = "enum"
+        self._metadata.typology = "enum"
 
     @property
     def value(self) -> str | float:
@@ -52,6 +52,10 @@ class HonParameterProgram(HonParameterEnum):
                 continue
             values[int(parameter.parameters["prCode"].value)] = name
         return dict(sorted(values.items()))
+
+    @property
+    def has_value(self) -> bool:
+        return True
 
     def set_value(self, value: str) -> None:
         self._value = value

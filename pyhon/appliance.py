@@ -1,13 +1,11 @@
 import asyncio
 import importlib
-import logging
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional, Dict, Any, TYPE_CHECKING, List, TypeVar, overload
-from typing_extensions import Self
+from typing import Optional, Dict, Any, TYPE_CHECKING, List, TypeVar, overload, Self
 
-from pyhon import diagnose, exceptions
+from pyhon import diagnose, exceptions, log
 from pyhon.appliances.base import ApplianceBase
 from pyhon.attributes import HonAttribute
 from pyhon.command_loader import HonCommandLoader
@@ -20,7 +18,7 @@ from pyhon.typedefs import Parameter
 if TYPE_CHECKING:
     from pyhon import HonAPI
 
-_LOGGER = logging.getLogger(__name__)
+_LOGGER = log.get_logger(__name__)
 
 T = TypeVar("T")
 
@@ -35,6 +33,12 @@ class HonAppliance:
         if attributes := info.get("attributes"):
             info["attributes"] = {v["parName"]: v["parValue"] for v in attributes}
         self._info: Dict[str, Any] = info
+        log.register_appliance(
+            self.appliance_type,
+            self.mac_address,
+            str(info.get("nickName", "")),
+            str(info.get("serialNumber", "")),
+        )
         self._api: Optional[HonAPI] = api
         self._appliance_model: Dict[str, Any] = {}
 
@@ -229,7 +233,28 @@ class HonAppliance:
         category = self._attributes.get("lastConnEvent", {}).get("category")
         if category in ("CONNECTED", "DISCONNECTED"):
             self.connection = category == "CONNECTED"
+        # Before the derived attributes, which override some values of offline
+        # appliances
+        self.sync_params_to_command("settings")
         self.refresh_derived_attributes()
+
+    def update_parameters(self, parameters: Any) -> None:
+        """Apply valid named/aliased updates, retaining new parameters."""
+        if not isinstance(parameters, list):
+            return
+        options = self.options
+        current = self._attributes.setdefault("parameters", {})
+        for parameter in parameters:
+            if not isinstance(parameter, dict) or not isinstance(
+                parameter.get("parName"), str
+            ):
+                continue
+            name = options.get(parameter["parName"], parameter["parName"])
+            if name in current:
+                current[name].update(parameter)
+            else:
+                _LOGGER.warning("%s: unknown parameter %s", self.nick_name, name)
+                current[name] = HonAttribute(parameter)
 
     async def load_statistics(self) -> None:
         self._statistics = await self.api.load_statistics(self)
@@ -241,7 +266,6 @@ class HonAppliance:
         if force or not self._last_update or self._last_update < min_age:
             self._last_update = now
             await self.load_attributes()
-            self.sync_params_to_command("settings")
 
     @property
     def command_parameters(self) -> Dict[str, Dict[str, str | float]]:
@@ -285,11 +309,14 @@ class HonAppliance:
     async def data_archive(self, path: Path) -> str:
         return await diagnose.zip_archive(self, path, anonymous=True)
 
-    def sync_command_to_params(self, command_name: str) -> None:
+    def sync_command_to_params(
+        self, command_name: str, params: Dict[str, str | float]
+    ) -> None:
         if not (command := self.commands.get(command_name)):
             return
         for key in self.attributes.get("parameters", {}):
-            if new := command.parameters.get(key):
+            new = command.parameters.get(key)
+            if new and key in params:
                 self.attributes["parameters"][key].update(
                     str(new.intern_value), shield=True
                 )
@@ -297,20 +324,46 @@ class HonAppliance:
     def sync_params_to_command(self, command_name: str) -> None:
         if not (command := self.commands.get(command_name)):
             return
-        for key in command.setting_keys:
+        for key, setting in command.settings.items():
             if (
                 new := self.attributes.get("parameters", {}).get(key)
             ) is None or new.value == "":
                 continue
-            setting = command.settings[key]
             try:
                 if not isinstance(setting, HonParameterRange):
-                    command.settings[key].value = str(new.value)
+                    self._set_reported_value(setting, str(new.value))
                 else:
-                    command.settings[key].value = float(new.value)
+                    self._set_reported_range_value(setting, float(new.value))
             except ValueError as error:
                 _LOGGER.info("Can't set %s - %s", key, error)
                 continue
+
+    @classmethod
+    def _set_reported_range_value(
+        cls, setting: HonParameterRange, value: float
+    ) -> None:
+        """Round to the nearest step: a wine cellar reports whole °F, so a
+        target of 8 °C comes back as 7.8, which a step of 1 rejects."""
+        try:
+            setting.value = cls._round_to_step(setting, value)
+        except ValueError:
+            # The limits come from the last program started by pyhon
+            setting.reset_allowed_values()
+            setting.value = cls._round_to_step(setting, value)
+
+    @staticmethod
+    def _round_to_step(setting: HonParameterRange, value: float) -> float:
+        steps = round((value - setting.min) / setting.step)
+        return round(setting.min + steps * setting.step, 2)
+
+    @staticmethod
+    def _set_reported_value(setting: Parameter, value: str | float) -> None:
+        try:
+            setting.value = value
+        except ValueError:
+            # The limits come from the last program started by pyhon
+            setting.reset_allowed_values()
+            setting.value = value
 
     def sync_command(
         self,
@@ -336,6 +389,8 @@ class HonAppliance:
                 self.sync_parameter(base_param, target_param)
 
     def sync_parameter(self, main: Parameter, target: Parameter) -> None:
+        if not main.has_value:
+            return
         if isinstance(main, HonParameterRange) and isinstance(
             target, HonParameterRange
         ):

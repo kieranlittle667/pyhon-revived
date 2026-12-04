@@ -3,9 +3,5 @@ venv/
 __pycache__/
 dist/
 **/*.egg-info/
-test*
-!tests/
-!tests/*.py
-.pytest_cache/
 build/
 .vscode/
