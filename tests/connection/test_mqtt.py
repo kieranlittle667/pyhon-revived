@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import pytest
 
 from pyhon.appliance import HonAppliance
 from pyhon.connection.api import TestAPI as FakeAPI
+from pyhon.connection import mqtt as mqtt_module
 from pyhon.connection.mqtt import MQTTClient
 from pyhon.hon import Hon
 
@@ -30,9 +32,13 @@ class FakeHon:  # pylint: disable=too-few-public-methods
     def __init__(self, appliances: list[HonAppliance]) -> None:
         self.appliances = appliances
         self.notified = 0
+        self.finished: list[str] = []
 
     def notify(self) -> None:
         self.notified += 1
+
+    def cycle_finished(self, mac: str) -> None:
+        self.finished.append(mac)
 
 
 @pytest.fixture(name="hon")
@@ -76,6 +82,19 @@ async def test_status_update_reaches_every_zone_and_base(hon: FakeHon) -> None:
     assert [a.zone for a in hon.appliances] == [1, 2, 0]
     assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
     assert hon.notified == 1
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "finished"),
+    [("2", "7", True), ("7", "7", False), ("7", "1", False), ("2", "3", False)],
+)
+async def test_cycle_end_is_reported_once(
+    hon: FakeHon, old: str, new: str, finished: bool
+) -> None:
+    client = client_for(hon)
+    change = {"parName": "machMode", "parOldVal": old, "parNewVal": new}
+    handle(client, TOPIC, {"parameters": [change]})
+    assert hon.finished == (["aa-bb-cc-dd-ee-ff"] if finished else [])
 
 
 async def test_presence_reaches_every_zone_and_base(hon: FakeHon) -> None:
@@ -229,3 +248,335 @@ async def test_dispatch_preserves_error_logging_and_next_message(
     assert "not json" in caplog.text
     assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
     assert hon.notified == 1
+
+
+class FakeFuture:  # pylint: disable=too-few-public-methods
+    def __init__(self, result: Any) -> None:
+        self._result = result
+
+    def result(self, _timeout: float) -> Any:
+        return self._result
+
+
+class FakeAck:  # pylint: disable=too-few-public-methods
+    def __init__(self, codes: list[int]) -> None:
+        self.reason_codes = codes
+
+
+class FakeMqtt:  # pylint: disable=too-few-public-methods
+    def __init__(self, refused: dict[str, int] | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.refused = refused or {}
+
+    def subscribe(self, packet: Any) -> FakeFuture:
+        topics = [s.topic_filter for s in packet.subscriptions]
+        self.calls.append(topics)
+        return FakeFuture(FakeAck([self.refused.get(t, 0) for t in topics]))
+
+
+def connected_client(hon: FakeHon, fake: FakeMqtt) -> MQTTClient:
+    # pylint: disable=protected-access
+    client = client_for(hon)
+    client._client = fake  # type: ignore[assignment]
+    client._state.subscribed = False
+    return client
+
+
+async def test_subscribe_once_per_shared_topic(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt()
+    client = connected_client(hon, fake)
+    client._subscribe_appliances()
+    assert fake.calls == [[TOPIC], [DISCONNECTED]]
+    assert client._state.subscribed
+
+
+async def test_refused_topic_is_logged_and_others_still_subscribed(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt(refused={TOPIC: 0x87})
+    client = connected_client(hon, fake)
+    with caplog.at_level(logging.WARNING):
+        client._subscribe_appliances()
+    assert fake.calls == [[TOPIC], [DISCONNECTED]]
+    assert client._state.subscribed
+    records = [r for r in caplog.records if r.name == "pyhon.connection.mqtt"]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert TOPIC in records[0].getMessage()
+    assert "135" in records[0].getMessage()
+
+
+async def test_subscribe_error_leaves_client_unsubscribed(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    class Broken(FakeMqtt):  # pylint: disable=too-few-public-methods
+        def subscribe(self, packet: Any) -> FakeFuture:
+            raise RuntimeError("timeout")
+
+    client = connected_client(hon, Broken())
+    client._subscribe_appliances()
+    assert not client._state.subscribed
+
+
+def test_client_sets_short_keep_alive(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    built: dict[str, Any] = {}
+    monkeypatch.setattr(
+        mqtt_module.mqtt5_client_builder,
+        "websockets_with_custom_authorizer",
+        lambda **kwargs: built.update(kwargs),
+    )
+    client = client_for(hon)
+    hon.api = SimpleNamespace(auth=SimpleNamespace(id_token="id"))  # type: ignore[assignment]
+    client._mobile_id = "mobile"
+    client._build_mqtt_client("token", 1)
+    assert built["keep_alive_interval_sec"] == mqtt_module.KEEP_ALIVE_INTERVAL == 60
+
+
+def status(event_id: int, value_: str = "10") -> dict[str, Any]:
+    change = {"parName": "tempSelZ2", "parOldVal": "8", "parNewVal": value_}
+    return {"parameters": [change], "eventId": str(event_id)}
+
+
+def mqtt_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == "pyhon.connection.mqtt"]
+
+
+async def test_event_id_gap_is_logged_as_warning(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = client_for(hon)
+    with caplog.at_level(logging.INFO):
+        handle(client, TOPIC, status(100))
+        handle(client, TOPIC, status(101))
+        handle(client, TOPIC, status(104))
+    missed = [r for r in mqtt_records(caplog) if "missed" in r.getMessage()]
+    assert [r.levelno for r in missed] == [logging.WARNING]
+    assert "2 MQTT messages missed (eventId 101 -> 104)" in missed[0].getMessage()
+
+
+async def test_event_id_gap_while_appliance_offline_is_info(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = client_for(hon)
+    with caplog.at_level(logging.INFO):
+        handle(client, TOPIC, status(100))
+        handle(client, DISCONNECTED, {"disconnectReason": "CONNECTION_LOST"})
+        handle(client, TOPIC, status(103))
+        handle(client, TOPIC, status(105))
+    missed = [r for r in mqtt_records(caplog) if "missed" in r.getMessage()]
+    # The first gap covers the appliance being offline, the second one does not
+    assert [r.levelno for r in missed] == [logging.INFO, logging.WARNING]
+
+
+async def test_event_id_reset_is_not_a_gap(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = client_for(hon)
+    with caplog.at_level(logging.INFO):
+        handle(client, TOPIC, status(251))
+        handle(client, TOPIC, status(0))
+        handle(client, TOPIC, status(1))
+    assert not [r for r in mqtt_records(caplog) if "missed" in r.getMessage()]
+
+
+async def test_duplicate_message_is_ignored(hon: FakeHon) -> None:
+    client = client_for(hon)
+    handle(client, TOPIC, status(100, "10"))
+    # The same message from the second client while the connection is renewed
+    handle(client, TOPIC, status(100, "12"))
+    assert [value(a, "tempSelZ2") for a in hon.appliances] == ["10", "10", "10"]
+    assert hon.notified == 1
+
+
+async def test_message_without_event_id_is_handled(hon: FakeHon) -> None:
+    client = client_for(hon)
+    change = {"parName": "tempSelZ2", "parOldVal": "8", "parNewVal": "10"}
+    handle(client, TOPIC, {"parameters": [change]})
+    handle(client, TOPIC, {"parameters": [change]})
+    assert hon.notified == 2
+
+
+async def test_connection_success_subscribes_without_watchdog(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    fake = FakeMqtt()
+    client = connected_client(hon, fake)
+    client._loop = asyncio.get_running_loop()
+    settings = SimpleNamespace(negotiated_settings=None)
+    await asyncio.to_thread(client._on_lifecycle_connection_success, settings, 0)
+    await asyncio.sleep(0)
+    assert client._subscribe_task is not None
+    await client._subscribe_task
+    assert fake.calls == [[TOPIC], [DISCONNECTED]]
+    assert client._state.subscribed
+    assert client._state.connected
+
+
+async def test_events_of_a_replaced_client_are_ignored(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    # pylint: disable=protected-access
+    client = connected_client(hon, FakeMqtt())
+    client._state.generation = 2
+    client._state.connected = True
+    client._state.subscribed = True
+    with caplog.at_level(logging.WARNING):
+        client._on_lifecycle_disconnection(SimpleNamespace(), 1)
+        client._on_lifecycle_connection_success(
+            SimpleNamespace(negotiated_settings=None), 1
+        )
+    assert client._state.connected and client._state.subscribed
+    assert not mqtt_records(caplog)
+
+
+async def test_unexpected_disconnection_is_a_warning(
+    hon: FakeHon, caplog: pytest.LogCaptureFixture
+) -> None:
+    # pylint: disable=protected-access
+    client = connected_client(hon, FakeMqtt())
+    client._state.connected = True
+    with caplog.at_level(logging.WARNING):
+        client._on_lifecycle_disconnection(SimpleNamespace(), 0)
+    assert not client._state.connected
+    assert [r.levelno for r in mqtt_records(caplog)] == [logging.WARNING]
+
+
+def renewal_client(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch, connects: bool
+) -> tuple[MQTTClient, Mock, Mock]:
+    # pylint: disable=protected-access
+    old, new = Mock(), Mock()
+    new.subscribe = FakeMqtt().subscribe
+    client = connected_client(hon, old)  # type: ignore[arg-type]
+    client._loop = asyncio.get_running_loop()
+    client._state.connected = client._state.subscribed = True
+    hon.api = SimpleNamespace(  # type: ignore[assignment]
+        auth=SimpleNamespace(authenticate=AsyncMock()),
+        load_aws_token=AsyncMock(return_value="aws"),
+    )
+
+    def build(_token: str, generation: int) -> Mock:
+        # The new client reports its connection attempt from a CRT thread
+        def start() -> None:
+            callback = (
+                client._on_lifecycle_connection_success
+                if connects
+                else client._on_lifecycle_connection_failure
+            )
+            data = SimpleNamespace(negotiated_settings=None, connack_packet=None)
+            threading.Thread(target=callback, args=(data, generation)).start()
+
+        new.start = Mock(side_effect=start)
+        return new
+
+    monkeypatch.setattr(client, "_build_mqtt_client", build)
+    return client, old, new
+
+
+async def test_renewal_switches_to_new_client_before_stopping_old(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    client, old, new = renewal_client(hon, monkeypatch, connects=True)
+    await client._renew()
+    hon.api.auth.authenticate.assert_awaited_once()
+    assert client._client is new
+    assert client._state.generation == 1
+    assert client._state.connected and client._state.subscribed
+    assert client._state.connected_at is not None
+    old.stop.assert_called_once()
+    new.stop.assert_not_called()
+    # A late disconnection of the old client does not touch the new one
+    client._on_lifecycle_disconnection(SimpleNamespace(), 0)
+    assert client._state.connected
+
+
+async def test_failed_renewal_keeps_old_client(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    client, old, new = renewal_client(hon, monkeypatch, connects=False)
+    await client._renew()
+    assert client._client is old
+    assert client._state.generation == 0
+    assert client._state.connected and client._state.subscribed
+    old.stop.assert_not_called()
+    new.stop.assert_called_once()
+    assert client._state.next_renewal_try > 0
+    assert client._state.renewal is None
+
+
+def test_renewal_due_after_limit() -> None:
+    # pylint: disable=protected-access
+    client = MQTTClient(SimpleNamespace(api=Mock(), appliances=[]), "test")  # type: ignore[arg-type]
+    client._state.next_renewal_try = 0.0
+    client._state.connected_at = None
+    assert not client._renewal_due()
+    client._state.connected_at = mqtt_module.time.time() - mqtt_module.RENEW_AFTER + 60
+    assert not client._renewal_due()
+    client._state.connected_at = mqtt_module.time.time() - mqtt_module.RENEW_AFTER
+    assert client._renewal_due()
+    client._state.next_renewal_try = mqtt_module.time.time() + 60
+    assert not client._renewal_due()
+
+
+@pytest.mark.parametrize("parameters", [None, 42, {}, [None, "bad", 7]])
+async def test_malformed_cycle_data_still_notifies(
+    hon: FakeHon, parameters: Any
+) -> None:
+    client = client_for(hon)
+    handle(client, TOPIC, {"parameters": parameters})
+    assert hon.notified == 1
+    assert hon.finished == []
+
+
+async def test_completion_refresh_survives_one_zone_failure(hon: FakeHon) -> None:
+    # pylint: disable=protected-access
+    client = client_for(hon)
+    hon.appliances[0].update_parameters = Mock(side_effect=ValueError("bad zone"))
+    handle(
+        client,
+        TOPIC,
+        {"parameters": [{"parName": "machMode", "parOldVal": "1", "parNewVal": "7"}]},
+    )
+    assert hon.finished == [hon.appliances[0].mac_address]
+    assert hon.notified == 1
+    assert value(hon.appliances[-1], "machMode") == "7"
+
+
+async def test_all_resources_close_after_maintenance_failure() -> None:
+    # pylint: disable=protected-access
+    hon = Hon()
+    hon._maintenance = SimpleNamespace(
+        close=AsyncMock(side_effect=RuntimeError("maintenance failed"))
+    )
+    mqtt = SimpleNamespace(close=AsyncMock())
+    api = SimpleNamespace(close=AsyncMock())
+    hon._mqtt_client = mqtt
+    hon._api = api
+    with pytest.raises(RuntimeError, match="maintenance failed"):
+        await hon.close()
+    mqtt.close.assert_awaited_once()
+    api.close.assert_awaited_once()
+    assert hon._maintenance is None
+    assert hon._mqtt_client is None
+
+
+async def test_close_during_renewal_stops_both_clients(
+    hon: FakeHon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # pylint: disable=protected-access
+    client, old, new = renewal_client(hon, monkeypatch, connects=True)
+    started = asyncio.Event()
+    monkeypatch.setattr(client, "_build_mqtt_client", Mock(return_value=new))
+    new.start.side_effect = started.set
+    client._watchdog_task = asyncio.create_task(client._renew())
+    await asyncio.wait_for(started.wait(), 1)
+    await client.close()
+    assert client._closed
+    assert client._watchdog_task is None
+    assert client._state.renewal is None
+    old.stop.assert_called_once()
+    new.stop.assert_called_once()
