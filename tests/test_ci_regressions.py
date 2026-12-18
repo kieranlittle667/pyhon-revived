@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock
 
+from pyhon import exceptions
 from pyhon.command_loader import HonCommandLoader
 from pyhon.commands import HonCommand
 from pyhon.connection.auth import HonAuth
@@ -89,6 +90,20 @@ class RefreshTests(IsolatedAsyncioTestCase):
             await self.auth.refresh()
         self.auth.authenticate.assert_not_awaited()
 
+    async def test_wrapped_connection_error_does_not_fall_back_to_password_login(self):
+        self.auth._session_id = "cached"
+        self.auth._code_verifier = "cached"
+        self.auth._get_tokens.side_effect = exceptions.HonConnectionError("network")
+        with self.assertRaises(exceptions.HonConnectionError):
+            await self.auth.refresh()
+        self.auth.authenticate.assert_not_awaited()
+
+    async def test_password_login_connection_error_is_propagated(self):
+        self.auth._session_id = ""
+        self.auth.authenticate.side_effect = exceptions.HonConnectionError("network")
+        with self.assertRaises(exceptions.HonConnectionError):
+            await self.auth.refresh()
+
 
 class ParameterContractTests(TestCase):
     def test_numeric_defaults_survive_enum_value_replacement(self):
@@ -131,7 +146,13 @@ class MQTTContractTests(TestCase):
     def setUp(self):
 
         self.client = MQTTClient(
-            SimpleNamespace(api=Mock(), appliances=[Mock()]), "test"
+            SimpleNamespace(
+                api=Mock(),
+                appliances=[
+                    SimpleNamespace(info={"topics": {"subscribe": ["test/topic"]}})
+                ],
+            ),
+            "test",
         )
 
     def test_missing_new_and_rejoined_negotiation_settings(self):
@@ -148,9 +169,9 @@ class MQTTContractTests(TestCase):
                 self.assertEqual(self.client._state.subscribed, expected)
 
     def test_partial_subscription_failure_can_be_retried(self):
+        self.client._client = Mock()
         self.client._subscribe = Mock(side_effect=[RuntimeError("offline"), None])
-        with self.assertRaises(RuntimeError):
-            self.client._subscribe_appliances()
+        self.client._subscribe_appliances()
         self.assertFalse(self.client._state.subscribed)
         self.client._subscribe_appliances()
         self.assertTrue(self.client._state.subscribed)

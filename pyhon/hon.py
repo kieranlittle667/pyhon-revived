@@ -8,6 +8,7 @@ from pyhon.appliance import HonAppliance
 from pyhon.connection.api import HonAPI
 from pyhon.connection.api import TestAPI
 from pyhon.connection.mqtt import MQTTClient
+from pyhon.maintenance import MaintenanceRefresher
 from pyhon.exceptions import NoAuthenticationException
 from pyhon import log
 
@@ -36,6 +37,7 @@ class Hon:
         self._mobile_id: str = mobile_id
         self._refresh_token: str = refresh_token
         self._mqtt_client: MQTTClient | None = None
+        self._maintenance: MaintenanceRefresher | None = None
         self._notify_function: Optional[Callable[[Any], None]] = None
 
     async def __aenter__(self) -> Self:
@@ -122,6 +124,18 @@ class Hon:
                 await self._create_appliance(appliance, api)
         if not self._mqtt_client:
             self._mqtt_client = await MQTTClient(self, self._mobile_id).create()
+        self._start_maintenance()
+
+    def _start_maintenance(self) -> None:
+        if not self._maintenance:
+            # Not the hon-test-data appliances: local files, anonymised MACs
+            account = [a for a in self._appliances if not isinstance(a.api, TestAPI)]
+            self._maintenance = MaintenanceRefresher(self, account)
+            self._maintenance.start()
+
+    def cycle_finished(self, mac: str) -> None:
+        if self._maintenance:
+            self._maintenance.cycle_finished(mac)
 
     def subscribe_updates(
         self, notify_function: Optional[Callable[[Any], None]]
@@ -135,9 +149,14 @@ class Hon:
     async def close(self) -> None:
         self._notify_function = None
         try:
-            if self._mqtt_client:
-                await self._mqtt_client.close()
-                self._mqtt_client = None
+            if self._maintenance:
+                maintenance, self._maintenance = self._maintenance, None
+                await maintenance.close()
         finally:
-            if self._api:
-                await self._api.close()
+            try:
+                if self._mqtt_client:
+                    mqtt_client, self._mqtt_client = self._mqtt_client, None
+                    await mqtt_client.close()
+            finally:
+                if self._api:
+                    await self._api.close()

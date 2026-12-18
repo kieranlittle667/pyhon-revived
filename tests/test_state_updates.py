@@ -50,7 +50,9 @@ def message(topic, payload):
 
 
 def client(device):
-    hon = SimpleNamespace(api=Mock(), appliances=[device], notify=Mock())
+    hon = SimpleNamespace(
+        api=Mock(), appliances=[device], notify=Mock(), cycle_finished=Mock()
+    )
     mqtt = MQTTClient(hon, "test")
     mqtt._loop = asyncio.get_running_loop()
     return mqtt, hon
@@ -227,6 +229,7 @@ async def test_shared_topic_isolates_failure_and_resolves_option_aliases():
     mqtt, hon = client(device)
     broken = SimpleNamespace(
         info=device.info,
+        mac_address=device.mac_address,
         update_parameters=Mock(side_effect=ValueError("bad appliance")),
     )
     hon.appliances.insert(0, broken)

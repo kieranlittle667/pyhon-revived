@@ -7,8 +7,8 @@ with open("README.md", "r", encoding="utf-8") as f:
 
 setup(
     name="pyhon-revived",
-    version="0.20.3.dev0",
-    author="Andre Basche, MichaÅ‚ MaÅ‚olepszy",
+    version="0.22.1.dev0",
+    author="Andre Basche, Michał Małolepszy",
     description="Control hOn devices with python",
     long_description=long_description,
     long_description_content_type="text/markdown",
