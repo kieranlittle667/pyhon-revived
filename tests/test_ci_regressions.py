@@ -63,46 +63,24 @@ class RuleTests(TestCase):
 class RefreshTests(IsolatedAsyncioTestCase):
     def setUp(self):
         self.auth = HonAuth(Mock(), "fake@example.invalid", "fake", Mock())
-        self.auth._session_id = "session"
-        self.auth._code_verifier = "verifier"
-        self.auth._get_tokens = AsyncMock(return_value=True)
         self.auth.authenticate = AsyncMock()
 
-    async def test_cached_session_avoids_credentials_login(self):
-        self.assertTrue(await self.auth.refresh("refresh-token"))
-        self.assertEqual(self.auth.refresh_token, "refresh-token")
-        self.auth.authenticate.assert_not_awaited()
-
-    async def test_expired_session_falls_back_to_credentials(self):
-        self.auth._get_tokens.side_effect = HonAuthenticationError()
+    async def test_refresh_logs_in_once_and_returns_true(self):
         self.assertTrue(await self.auth.refresh())
         self.auth.authenticate.assert_awaited_once()
 
-    async def test_missing_session_and_rejected_login_return_false(self):
-        self.auth._session_id = ""
-        self.auth.authenticate.side_effect = HonAuthenticationError()
-        self.assertFalse(await self.auth.refresh())
-        self.auth._get_tokens.assert_not_awaited()
-
-    async def test_transport_failure_propagates_without_credentials_retry(self):
-        self.auth._get_tokens.side_effect = OSError("offline")
-        with self.assertRaises(OSError):
+    async def test_rejected_login_propagates(self):
+        self.auth.authenticate.side_effect = exceptions.HonInvalidCredentialsError(
+            "invalid"
+        )
+        with self.assertRaises(exceptions.HonInvalidCredentialsError):
             await self.auth.refresh()
-        self.auth.authenticate.assert_not_awaited()
 
-    async def test_wrapped_connection_error_does_not_fall_back_to_password_login(self):
-        self.auth._session_id = "cached"
-        self.auth._code_verifier = "cached"
-        self.auth._get_tokens.side_effect = exceptions.HonConnectionError("network")
-        with self.assertRaises(exceptions.HonConnectionError):
-            await self.auth.refresh()
-        self.auth.authenticate.assert_not_awaited()
-
-    async def test_password_login_connection_error_is_propagated(self):
-        self.auth._session_id = ""
+    async def test_connection_failure_propagates_without_another_login(self):
         self.auth.authenticate.side_effect = exceptions.HonConnectionError("network")
         with self.assertRaises(exceptions.HonConnectionError):
             await self.auth.refresh()
+        self.auth.authenticate.assert_awaited_once()
 
 
 class ParameterContractTests(TestCase):
@@ -187,9 +165,7 @@ class ResponseLifetimeTests(IsolatedAsyncioTestCase):
             cognito_token="fake",
             refresh_token="fake",
             id_token="fake",
-            token_expires_soon=False,
-            token_is_expired=False,
-            refresh=AsyncMock(),
+            ensure_authenticated=AsyncMock(),
         )
         self.handler.create = AsyncMock(return_value=self.handler)
         self.events = []
@@ -204,7 +180,10 @@ class ResponseLifetimeTests(IsolatedAsyncioTestCase):
             self.events.append(("enter", status))
             try:
                 yield SimpleNamespace(
-                    status=status, json=AsyncMock(side_effect=json_error)
+                    status=status,
+                    json=AsyncMock(side_effect=json_error),
+                    request_info=SimpleNamespace(url="https://example.invalid"),
+                    text=AsyncMock(return_value="response"),
                 )
             finally:
                 self.events.append(("exit", status))
@@ -212,8 +191,13 @@ class ResponseLifetimeTests(IsolatedAsyncioTestCase):
         return request
 
     async def test_refresh_relogin_and_response_release_order(self):
+        async def ensure(token=""):
+            if token:
+                self.assertEqual(self.events[-1], ("exit", 401))
+
+        self.handler.auth.ensure_authenticated.side_effect = ensure
         async with self.handler._intercept(
-            self.responses([401, 403, 200]), "https://example.invalid"
+            self.responses([401, 200]), "https://example.invalid"
         ) as response:
             self.assertEqual(response.status, 200)
         self.assertEqual(
@@ -221,23 +205,22 @@ class ResponseLifetimeTests(IsolatedAsyncioTestCase):
             [
                 ("enter", 401),
                 ("exit", 401),
-                ("enter", 403),
-                ("exit", 403),
                 ("enter", 200),
                 ("exit", 200),
             ],
         )
-        self.handler.auth.refresh.assert_awaited_once()
-        self.handler.create.assert_awaited_once()
+        self.assertEqual(self.handler.auth.ensure_authenticated.await_count, 2)
+        self.handler.auth.ensure_authenticated.assert_awaited_with("fake")
+        self.handler.create.assert_not_awaited()
 
     async def test_retries_are_bounded_and_close_final_failed_response(self):
         with self.assertRaises(HonAuthenticationError):
             async with self.handler._intercept(
-                self.responses([401, 401, 403]), "https://example.invalid"
+                self.responses([401, 403, 200]), "https://example.invalid"
             ):
                 self.fail("A rejected response must not reach the caller")
         self.assertEqual(self.events[-1], ("exit", 403))
-        self.assertEqual(len(self.events), 6)
+        self.assertEqual(len(self.events), 4)
 
     async def test_invalid_response_json_closes_response(self):
 
