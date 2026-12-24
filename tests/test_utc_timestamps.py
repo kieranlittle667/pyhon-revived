@@ -1,10 +1,9 @@
-"""UTC timestamps preserve authentication expiry and optimistic state locks."""
+"""UTC timestamps preserve optimistic state locks."""
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from pyhon.attributes import HonAttribute
-from pyhon.connection.auth import HonAuth
 
 
 def test_attribute_lock_uses_aware_utc_and_expires():
@@ -17,9 +16,3 @@ def test_attribute_lock_uses_aware_utc_and_expires():
         clock.now.return_value += timedelta(minutes=1)
         value.update("0")
         assert value.value == 0
-
-
-def test_auth_expiry_is_aware_utc():
-    auth = HonAuth(Mock(), "fake@example.invalid", "fake", Mock())
-    assert auth._expires.utcoffset() == timedelta(0)  # pylint: disable=protected-access
-    assert auth.token_is_expired is False

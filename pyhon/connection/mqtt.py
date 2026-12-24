@@ -333,9 +333,10 @@ class MQTTClient:
             await self._hon.api.auth.refresh()
             self._state.needs_reauth = False
         aws_token = await self._hon.api.load_aws_token()
+        id_token = self._hon.api.auth.id_token
         loop = asyncio.get_running_loop()
         self._client = await loop.run_in_executor(
-            None, self._build_mqtt_client, aws_token, self._state.generation
+            None, self._build_mqtt_client, aws_token, id_token, self._state.generation
         )
         self.client.start()
 
@@ -353,8 +354,9 @@ class MQTTClient:
             # broker needs a valid one, so a session refresh is not enough.
             await self._hon.api.auth.authenticate()
             aws_token = await self._hon.api.load_aws_token()
+            id_token = self._hon.api.auth.id_token
             client = await loop.run_in_executor(
-                None, self._build_mqtt_client, aws_token, generation
+                None, self._build_mqtt_client, aws_token, id_token, generation
             )
             client.start()
             if not await asyncio.wait_for(connected, CONNECT_TIMEOUT):
@@ -388,13 +390,15 @@ class MQTTClient:
             and now >= self._state.next_renewal_try
         )
 
-    def _build_mqtt_client(self, aws_token: str, generation: int) -> mqtt5.Client:
+    def _build_mqtt_client(
+        self, aws_token: str, id_token: str, generation: int
+    ) -> mqtt5.Client:
         client: mqtt5.Client = mqtt5_client_builder.websockets_with_custom_authorizer(
             endpoint=const.AWS_ENDPOINT,
             auth_authorizer_name=const.AWS_AUTHORIZER,
             auth_authorizer_signature=aws_token,
             auth_token_key_name="token",
-            auth_token_value=self._hon.api.auth.id_token,
+            auth_token_value=id_token,
             client_id=f"{self._mobile_id}_{secrets.token_hex(8)}",
             on_lifecycle_stopped=self._on_lifecycle_stopped,
             on_lifecycle_connection_success=lambda data: (

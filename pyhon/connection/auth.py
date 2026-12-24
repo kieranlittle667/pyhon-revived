@@ -1,9 +1,10 @@
+import asyncio
 import base64
 import hashlib
 import json
 import secrets
+import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from typing import Tuple
 
 import aiohttp
@@ -12,7 +13,7 @@ from aiohttp import ClientResponse
 from pyhon import const, exceptions, log
 from pyhon.connection.device import HonDevice
 from pyhon.connection.handler.auth import HonAuthConnectionHandler
-from pyhon.helper import redact_url
+from pyhon.helper import redact_url, warn_refresh_token
 
 _LOGGER = log.get_logger(__name__)
 
@@ -26,8 +27,9 @@ class HonAuthData:
 
 
 class HonAuth:
-    _TOKEN_EXPIRES_AFTER_HOURS = 8
-    _TOKEN_EXPIRE_WARNING_HOURS = 7
+    # hOn rejecting a younger token means it rejects the request, not the
+    # token (e.g. 403 "Missing Authentication Token" for an unknown path).
+    _MIN_REJECTED_TOKEN_AGE = 5 * 60
 
     def __init__(
         self,
@@ -36,14 +38,14 @@ class HonAuth:
         password: str,
         device: HonDevice,
     ) -> None:
+        self._session = session
         self._request = HonAuthConnectionHandler(session)
         self._email = email
         self._password = password
         self._device = device
-        self._expires: datetime = datetime.now(UTC)
+        self._logged_in_at = 0.0  # time.monotonic()
         self._auth = HonAuthData()
-        self._session_id = ""
-        self._code_verifier = ""
+        self._lock = asyncio.Lock()
 
     @property
     def cognito_token(self) -> str:
@@ -60,17 +62,6 @@ class HonAuth:
     @property
     def refresh_token(self) -> str:
         return self._auth.refresh_token
-
-    def _check_token_expiration(self, hours: int) -> bool:
-        return datetime.now(UTC) >= self._expires + timedelta(hours=hours)
-
-    @property
-    def token_is_expired(self) -> bool:
-        return self._check_token_expiration(self._TOKEN_EXPIRES_AFTER_HOURS)
-
-    @property
-    def token_expires_soon(self) -> bool:
-        return self._check_token_expiration(self._TOKEN_EXPIRE_WARNING_HOURS)
 
     async def _error_logger(self, response: ClientResponse, fail: bool = True) -> None:
         output = "hOn Authentication Error\n"
@@ -127,7 +118,9 @@ class HonAuth:
                 await self._error_logger(response)
             return session_id
 
-    async def _get_tokens(self, session_id: str, code_verifier: str) -> bool:
+    async def _get_tokens(
+        self, session_id: str, code_verifier: str
+    ) -> HonAuthData | None:
         """Exchange the session id + PKCE verifier for the auth tokens."""
         async with self._request.post(
             f"{const.API_URL}/ciam/token",
@@ -135,18 +128,42 @@ class HonAuth:
         ) as response:
             if response.status != 200:
                 await self._error_logger(response)
-                return False
+                return None
             tokens = (await response.json()).get("tokens", {})
-            self._auth.id_token = tokens.get("id_token", "")
-            self._auth.access_token = tokens.get("access_token", "")
-            self._auth.refresh_token = tokens.get("refresh_token", "")
-            self._auth.cognito_token = tokens.get("cognito_token", "")
-            if not (self._auth.cognito_token and self._auth.id_token):
+            auth = HonAuthData(
+                id_token=tokens.get("id_token", ""),
+                access_token=tokens.get("access_token", ""),
+                refresh_token=tokens.get("refresh_token", ""),
+                cognito_token=tokens.get("cognito_token", ""),
+            )
+            if not (auth.cognito_token and auth.id_token):
                 await self._error_logger(response)
-                return False
-        return True
+                return None
+        return auth
+
+    async def ensure_authenticated(self, rejected_id_token: str = "") -> None:
+        """Make the tokens usable for the next request.
+
+        Log in without tokens, or when hOn rejected the current id_token. No
+        renewal ahead of expiry: the MQTT renewal logs in every 7 h 50 min,
+        and an expired token is rejected and replaced here. Checked under the
+        lock, so after a parallel request logged in this is a no-op.
+        """
+        async with self._lock:
+            if not (self.cognito_token and self.id_token):
+                await self._authenticate()
+            elif rejected_id_token and rejected_id_token == self.id_token:
+                token_age = time.monotonic() - self._logged_in_at
+                if token_age < self._MIN_REJECTED_TOKEN_AGE:
+                    raise exceptions.HonAuthenticationError("hOn rejected a new token")
+                await self._authenticate()
 
     async def authenticate(self) -> None:
+        """Log in with email and password, even with valid tokens."""
+        async with self._lock:
+            await self._authenticate()
+
+    async def _authenticate(self) -> None:
         """Authenticate against the hOn CIAM endpoint with email/password.
 
         Replaces the legacy Salesforce Aura / OAuth2 login that Haier retired
@@ -154,61 +171,37 @@ class HonAuth:
         ``/ciam/token`` (PKCE); the old ``/commands/v1/appliance`` listing
         returns an empty list.
         """
-        self.clear()
+        # The old tokens stay usable until the new ones arrive
+        self._clear_session()
         code_verifier, code_challenge = self._generate_pkce_pair()
         try:
             if not (session_id := await self._get_session_id(code_challenge)):
                 raise exceptions.HonAuthenticationError("Can't get session id")
-            if not await self._get_tokens(session_id, code_verifier):
+            if not (auth := await self._get_tokens(session_id, code_verifier)):
                 raise exceptions.HonAuthenticationError("Can't get api token")
         except (aiohttp.ClientError, TimeoutError) as error:
             # aiohttp messages can carry the /ciam/authorize URL with the password
             raise exceptions.HonConnectionError(type(error).__name__) from None
-        self._session_id = session_id
-        self._code_verifier = code_verifier
-        self._expires = datetime.now(UTC)
+        self._auth = auth
+        self._logged_in_at = time.monotonic()
 
     async def refresh(self, refresh_token: str = "") -> bool:
-        """Refresh the session.
+        """Log in with email and password.
 
-        ``/ciam/token`` has no separate refresh-token grant, but replaying the
-        same ``session_id``/``code_verifier`` pair from the original login
-        mints fresh tokens without resubmitting credentials (confirmed to
-        still work at least 24h after login). Try that cheap path first, and
-        only fall back to a full credentials-based ``authenticate()`` once the
-        cached session has actually expired or none is cached yet.
+        Replaying the CIAM session gave a new cognito_token but the same
+        id_token, so it didn't extend the login. Raises the login errors;
+        always returns True (kept for older callers).
         """
-        if refresh_token:
-            self._auth.refresh_token = refresh_token
-        if await self._refresh_cached_session():
-            return True
-        try:
-            await self.authenticate()
-        except exceptions.HonConnectionError:
-            raise
-        except exceptions.HonAuthenticationError:
-            return False
+        warn_refresh_token(refresh_token)
+        await self.authenticate()
         return True
 
-    async def _refresh_cached_session(self) -> bool:
-        if self._session_id and self._code_verifier:
-            try:
-                if await self._get_tokens(self._session_id, self._code_verifier):
-                    self._expires = datetime.now(UTC)
-                    return True
-            except exceptions.HonConnectionError:
-                raise
-            except exceptions.HonAuthenticationError:
-                pass
-        return False
+    def _clear_session(self) -> None:
+        self._session.cookie_jar.clear_domain(const.API_URL.rsplit("/", maxsplit=1)[-1])
+        self._request.called_urls = []
 
     def clear(self) -> None:
-        self._request.session.cookie_jar.clear_domain(
-            const.API_URL.rsplit("/", maxsplit=1)[-1]
-        )
-        self._request.called_urls = []
-        self._session_id = ""
-        self._code_verifier = ""
+        self._clear_session()
         self._auth.cognito_token = ""
         self._auth.id_token = ""
         self._auth.access_token = ""
