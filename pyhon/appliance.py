@@ -115,9 +115,10 @@ class HonAppliance:
     @connection.setter
     def connection(self, connection: bool) -> None:
         self._connection = connection
-        self._attributes.setdefault("lastConnEvent", {})["category"] = (
-            "CONNECTED" if connection else "DISCONNECTED"
-        )
+        event = self._attributes.get("lastConnEvent")
+        if not isinstance(event, dict):
+            event = self._attributes["lastConnEvent"] = {}
+        event["category"] = "CONNECTED" if connection else "DISCONNECTED"
 
     def refresh_derived_attributes(self) -> None:
         """Recalculate state derived from parameters after either REST or MQTT."""
@@ -241,10 +242,20 @@ class HonAppliance:
                 self._attributes.setdefault("parameters", {})[name] = HonAttribute(
                     values
                 )
+        # A null cloud event is not a disconnect. Keep the last valid event
+        # and connection flag so this snapshot cannot break subsequent pushes.
+        if "lastConnEvent" in attributes and not isinstance(
+            attributes["lastConnEvent"], dict
+        ):
+            attributes.pop("lastConnEvent")
         self._attributes |= attributes
-        category = self._attributes.get("lastConnEvent", {}).get("category")
-        if category in ("CONNECTED", "DISCONNECTED"):
-            self.connection = category == "CONNECTED"
+        event = self._attributes.get("lastConnEvent")
+        category = event.get("category") if isinstance(event, dict) else None
+        self.connection = (
+            category == "CONNECTED"
+            if category in ("CONNECTED", "DISCONNECTED")
+            else self.connection
+        )
         # Before the derived attributes, which override some values of offline
         # appliances
         self.sync_params_to_command("settings")
